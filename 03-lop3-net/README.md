@@ -101,7 +101,7 @@ The Fashion-MNIST net below is the script default: 3,840 gates, two thermometer 
 
 `6,220 + 221 + 50 = 6,491` logic ops, against `6,493` `LOP3.LUT`s in the original kernel. The four spill pairs are the gap. Weight VRAM stays `0` bytes.
 
-Bit-exactness on this checkpoint: **`10,000 / 10,000`** Fashion-MNIST predictions match the discrete PyTorch net. Large batches on one M10, `cudaEvent`, 3 warmup launches and 10 timed launches:
+Bit-exactness on this checkpoint: **`10,000 / 10,000`** Fashion-MNIST predictions match the discrete PyTorch net. One chip, `cudaEvent`, 3 warmup launches and 10 timed launches:
 
 | Batch | `infer_fast` | `infer_u8` |
 |---|---:|---:|
@@ -109,7 +109,17 @@ Bit-exactness on this checkpoint: **`10,000 / 10,000`** Fashion-MNIST prediction
 | `65,536` | `309 M/s` (`0.212 ms`) | `295 M/s` |
 | `262,144` | `351 M/s` (`0.747 ms`) | `333 M/s` |
 
-The original 3090 peak at `B = 262,144` is `7,758 M/s`. That card has `10,496` CUDA cores. One M10 chip has `640`. `351 M/s` is the rate this chip delivers for the same classifier, not a scaled-down copy of the 3090 number.
+A Tesla M10 card is four of those chips. With the model server unloaded, the same verifier ran on all four at once (`CUDA_VISIBLE_DEVICES` 0 through 3). Each chip again matched **`10,000 / 10,000`**. `infer_fast` at `B = 262,144`:
+
+| GPU | `4,096` | `65,536` | `262,144` |
+|---|---:|---:|---:|
+| 0 | `86.7 M/s` | `308.1 M/s` | `348.9 M/s` |
+| 1 | `87.6 M/s` | `309.1 M/s` | `349.2 M/s` |
+| 2 | `85.5 M/s` | `307.0 M/s` | `348.0 M/s` |
+| 3 | `85.9 M/s` | `307.4 M/s` | `348.5 M/s` |
+| **Card** | **`345.6 M/s`** | **`1.232 B/s`** | **`1.395 B/s`** |
+
+`infer_u8` on the whole card at `B = 262,144` is **`1.338 B/s`**. The four chips stay within about 1% of each other. The original 3090 peak at that batch is `7,758 M/s` on `10,496` cores. This measurement is the four Maxwell chips on one M10, `2,560` cores together, doing the same classifier with nothing else loaded.
 
 ```bash
 # Train on CPU. Skip nvcc here if the trainer and the M10 are different machines.
