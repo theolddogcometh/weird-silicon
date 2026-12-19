@@ -81,6 +81,49 @@ Measured via `cudaEvent` on NVIDIA RTX 3090 (SM86) against a pure C++ `cublasGem
 - **Capacity ceiling:** Staying strictly inside a single `128 KiB` L1 I-cache (`<= 8,192` SASS instructions, `0 B` weight VRAM) caps the circuit at `~3,840` sparse boolean gates, giving a `2.84%-5.33%` accuracy gap vs dense FP16 MLPs on Fashion-MNIST (`3.94%-4.68%` on MNIST). Fixed-wire boolean circuits are also not shift- or flip-invariant. LOP3-NET is built for ultra-fast, zero-VRAM, zero-DRAM-contention sidecar classifiers, routers, and filters rather than replacing dense vision backbones.
 - **Nsight Compute (`ncu`) disclosure:** Non-root `ncu` hardware counter profiling returned `ERR_NVGPUCTRPERM` (`RmProfilingAdminOnly=1`; see [`metrics/ncu_probe_output.txt`](metrics/ncu_probe_output.txt)). Hardware proof therefore rests on four independent non-privileged measurements: static `cuobjdump -sass` census, `nvcc --ptxas-options=-v` memory/spill logs, live `nvidia-smi dmon`, and `>300 MB` cold-DRAM / 256 MB co-execution `cudaEvent` benchmarks.
 
+## Tesla M10 (SM50)
+
+This fork keeps one `lop3.b32` per gate and compiles it for compute capability 5.0. A Tesla M10 is Maxwell (GM107, 640 CUDA cores, 8 GB). CUDA 12.0 `nvcc -arch=sm_50` accepts `lop3.b32`. `ptxas` lowers a plain integer expansion of the same truth table into many `LOP3.LUT`s, so the emitter uses the opcode directly.
+
+The Fashion-MNIST net below is the script default: 3,840 gates, two thermometer cuts (`0.12`, `0.55`, `in_dim = 1568`), 16 branches, `k = 60`, `width = 60`, `depth = 4`, `votes = 6`. It was trained for 40 epochs on the M10 CPUs in 110 seconds. Discrete test accuracy is **84.59%** (soft **84.87%**). The original SM86 checkpoint, trained with three cuts (`in_dim = 2352`), is **84.63%** discrete.
+
+`nvcc -O3 -arch=sm_50 --ptxas-options=-v` on `lop3_fashion_mnist_infer_fast`:
+
+| | This M10 build | Original SM86 `infer_fast` |
+|---|---:|---:|
+| SASS instructions | `7,386` | `7,312` |
+| `LOP3.LUT` | `6,220` | `6,493` |
+| Other logic ops | `221` `LOP.AND`, `50` `LOP.XOR` | — |
+| Input loads | `743` `LDG.E.CI` | `778` `LDG.E.CONSTANT` |
+| Weight loads | `0` | `0` |
+| Spills | `16 B` store / `16 B` load (`4` `STL`, `4` `LDL`) | `0 / 0` |
+| Registers | `255` | `255` |
+
+`6,220 + 221 + 50 = 6,491` logic ops, against `6,493` `LOP3.LUT`s in the original kernel. The four spill pairs are the gap. Weight VRAM stays `0` bytes.
+
+Bit-exactness on this checkpoint: **`10,000 / 10,000`** Fashion-MNIST predictions match the discrete PyTorch net. Large batches on one M10, `cudaEvent`, 3 warmup launches and 10 timed launches:
+
+| Batch | `infer_fast` | `infer_u8` |
+|---|---:|---:|
+| `4,096` | `87 M/s` (`0.047 ms`) | `83 M/s` |
+| `65,536` | `309 M/s` (`0.212 ms`) | `295 M/s` |
+| `262,144` | `351 M/s` (`0.747 ms`) | `333 M/s` |
+
+The original 3090 peak at `B = 262,144` is `7,758 M/s`. That card has `10,496` CUDA cores. One M10 chip has `640`. `351 M/s` is the rate this chip delivers for the same classifier, not a scaled-down copy of the 3090 number.
+
+```bash
+# Train on CPU. Skip nvcc here if the trainer and the M10 are different machines.
+python3 train.py --dataset fashion_mnist --out-dir runs/fashion_mnist_m10 --skip-mlp --skip-compile --epochs 40
+
+# Pack the test set and write the kernel. --limit 10000 is the full test split.
+python3 m10_export.py --checkpoint runs/fashion_mnist_m10/lop3_model.pt --out-dir runs/fashion_mnist_m10/m10lop --limit 10000
+
+nvcc -O3 -arch=sm_50 --ptxas-options=-v m10_verify.cu runs/fashion_mnist_m10/m10lop/lop3_fashion_mnist.cu -o runs/fashion_mnist_m10/m10lop/verify
+./runs/fashion_mnist_m10/m10lop/verify runs/fashion_mnist_m10/m10lop
+```
+
+`compile_lop3_net(..., arch="sm_50")` is the default. Pass `--arch sm_86` to `train.py` for the original 3090 path.
+
 ## Build & Reproduce (CUDA SM86+)
 
 ```bash
@@ -97,6 +140,7 @@ python3 benchmark_and_profile.py --run-dir runs/fashion_mnist_final --baseline m
 ## Files
 
 - [`lop3_net/layers.py`](lop3_net/layers.py) - 8-parameter trilinear `LUT3Layer`, `MultiBranchLOP3Net`, SWAR bit-packer
-- [`lop3_net/compiler.py`](lop3_net/compiler.py) - PyTorch -> SM86 CUDA/PTX `lop3.b32` compiler, bit-sliced CSA/argmax generator, `cuobjdump -sass` auditor
+- [`lop3_net/compiler.py`](lop3_net/compiler.py) - PyTorch -> CUDA/PTX `lop3.b32` compiler, default `sm_50`, bit-sliced CSA/argmax generator, `cuobjdump -sass` auditor
 - [`train.py`](train.py), [`benchmark_cpp.cu`](benchmark_cpp.cu), [`benchmark_and_profile.py`](benchmark_and_profile.py) - training, C++ cuBLAS baseline, cold-DRAM & co-execution suite
+- [`m10_export.py`](m10_export.py), [`m10_verify.cu`](m10_verify.cu) - write the kernel plus a packed test set, then check all 10,000 predictions and time large batches on an M10
 - [`sass/`](sass/) & [`metrics/`](metrics/) - verbatim SM86 `cuobjdump -sass` excerpts and raw benchmark JSONs
