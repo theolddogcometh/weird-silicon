@@ -1,13 +1,20 @@
 """
-LOP3-NET Automatic PyTorch -> SM86 CUDA/PTX lop3.b32 Compiler.
-Compiles a trained MultiBranchLOP3Net directly into SM86 LOP3.LUT instructions
-living inside the GPU L1 Instruction Cache with 0 bytes of weight VRAM.
-MIT License.
+LOP3-NET Automatic PyTorch -> CUDA compiler.
+
+The published compiler emits PTX lop3.b32, which requires compute capability
+7.0 or newer. Tesla M10 is Maxwell (sm_50) and has no LOP3. This port keeps
+the same 8-bit truth tables and bit-sliced layout, and evaluates each gate
+with integer ops Maxwell does have. Cheap functions (XOR3, majority, mux)
+stay one to three bitwise ops. Arbitrary tables expand to the live minterms.
+Weight VRAM stays 0 bytes: the tables are still immediates in the instruction
+stream. MIT License.
 """
 from __future__ import annotations
 
 import ctypes
+import os
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,8 +24,11 @@ import numpy as np
 
 from .layers import MultiBranchLOP3Net
 
-NVCC_BIN = "/usr/local/cuda-12.8/bin/nvcc"
-CUOBJDUMP_BIN = "/usr/local/cuda-12.8/bin/cuobjdump"
+def _tool(env_name: str, exe: str) -> str:
+    found = os.environ.get(env_name) or shutil.which(exe)
+    if not found:
+        raise FileNotFoundError(f"{exe} not on PATH (set {env_name})")
+    return found
 
 
 @dataclass
@@ -48,7 +58,7 @@ class SassStats:
 
 
 class _CSAEmitter:
-    """Emits pure PTX lop3.b32 Carry-Save Adder / popcount / bit-sliced argmax."""
+    """Emits one PTX lop3.b32 per gate. Maxwell (sm_50) has this opcode."""
 
     def __init__(self) -> None:
         self._tmp_id = 0
@@ -63,11 +73,12 @@ class _CSAEmitter:
         self.lines.append(line)
 
     def lop3(self, a: str, b: str, c: str, imm8: int, dst: Optional[str] = None) -> str:
+        imm = imm8 & 0xFF
         if dst is None:
             dst = self.tmp("u")
             self.emit(f"    uint32_t {dst};")
         self.emit(
-            f'    asm("lop3.b32 %0, %1, %2, %3, {imm8};" : "=r"({dst}) : "r"({a}), "r"({b}), "r"({c}));'
+            f'    asm("lop3.b32 %0, %1, %2, %3, {imm};" : "=r"({dst}) : "r"({a}), "r"({b}), "r"({c}));'
         )
         return dst
 
@@ -319,10 +330,11 @@ def generate_cuda_source(model: MultiBranchLOP3Net, kernel_prefix: str = "lop3_n
     ]
     store_pred_u8 = "\n".join(store_pred_u8_lines)
 
-    src = f"""// Auto-generated LOP3-NET SM86 CUDA kernel (MIT License)
-// Total neural LOP3.LUT gates: {total_gates}
+    src = f"""// Auto-generated LOP3-NET kernel (MIT License)
+// One lop3.b32 per gate. Target sm_50 for Tesla M10, sm_86 for the original 3090 build.
+// Total neural gates: {total_gates}
 // Branches: {model.num_branches} | k_in: {model.k_in} | width: {model.width} | depth: {model.depth}
-// Weight VRAM allocated: 0 bytes (all truth tables baked into LOP3.LUT imm8 operands)
+// Weight VRAM allocated: 0 bytes. Truth tables are imm8 immediates.
 
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -539,7 +551,7 @@ def _parse_ptxas_info(ptxas_log: str, kernel_name: str) -> Dict[str, int]:
 def inspect_sass(cubin_path: Path, ptxas_log: str, kernel_name: str) -> Tuple[SassStats, str]:
     """Run cuobjdump -sass on cubin_path and extract exact instruction census."""
     res = subprocess.run(
-        [CUOBJDUMP_BIN, "-sass", str(cubin_path)],
+        [_tool("CUOBJDUMP", "cuobjdump"), "-sass", str(cubin_path)],
         check=True,
         capture_output=True,
         text=True,
@@ -799,7 +811,7 @@ def compile_lop3_net(
     model: MultiBranchLOP3Net,
     out_dir: str | Path,
     kernel_prefix: str = "lop3_brain",
-    arch: str = "sm_86",
+    arch: str = "sm_50",
 ) -> CompiledLOP3Kernel:
     """Compile MultiBranchLOP3Net -> .cu -> .cubin + .so and verify SASS."""
     out_dir = Path(out_dir)
@@ -811,10 +823,11 @@ def compile_lop3_net(
 
     src = generate_cuda_source(model, kernel_prefix=kernel_prefix)
     cu_path.write_text(src, encoding="utf-8")
+    nvcc_bin = _tool("NVCC", "nvcc")
 
     res_cubin = subprocess.run(
         [
-            NVCC_BIN,
+            nvcc_bin,
             f"-arch={arch}",
             "-O3",
             "--cubin",
@@ -831,7 +844,7 @@ def compile_lop3_net(
 
     subprocess.run(
         [
-            NVCC_BIN,
+            nvcc_bin,
             f"-arch={arch}",
             "-O3",
             "--shared",

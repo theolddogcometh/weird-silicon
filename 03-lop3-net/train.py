@@ -12,11 +12,13 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Tuple
 
+import gzip
+import urllib.request
+
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchvision import datasets
 
 from lop3_net import (
     MultiBranchLOP3Net,
@@ -42,23 +44,57 @@ FASHION_CLASSES = [
 MNIST_CLASSES = [str(i) for i in range(10)]
 
 
+def _idx_images(path: Path) -> torch.Tensor:
+    raw = gzip.open(path, "rb").read()
+    n = int.from_bytes(raw[4:8], "big")
+    rows = int.from_bytes(raw[8:12], "big")
+    cols = int.from_bytes(raw[12:16], "big")
+    data = np.frombuffer(raw, dtype=np.uint8, offset=16)
+    return torch.from_numpy(data.reshape(n, rows, cols).copy())
+
+
+def _idx_labels(path: Path) -> torch.Tensor:
+    raw = gzip.open(path, "rb").read()
+    data = np.frombuffer(raw, dtype=np.uint8, offset=8)
+    return torch.from_numpy(data.astype(np.int64).copy())
+
+
+def _fetch(url: str, dest: Path) -> None:
+    if dest.exists() and dest.stat().st_size > 0:
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    urllib.request.urlretrieve(url, dest)
+
+
 def load_dataset(name: str, data_root: str = "./data"):
-    Path(data_root).mkdir(parents=True, exist_ok=True)
+    root = Path(data_root)
     if name == "fashion_mnist":
-        tr = datasets.FashionMNIST(data_root, train=True, download=True)
-        te = datasets.FashionMNIST(data_root, train=False, download=True)
+        base = "http://fashion-mnist.s3-website.eu-central-1.amazonaws.com"
+        files = {
+            "train-images-idx3-ubyte.gz": f"{base}/train-images-idx3-ubyte.gz",
+            "train-labels-idx1-ubyte.gz": f"{base}/train-labels-idx1-ubyte.gz",
+            "t10k-images-idx3-ubyte.gz": f"{base}/t10k-images-idx3-ubyte.gz",
+            "t10k-labels-idx1-ubyte.gz": f"{base}/t10k-labels-idx1-ubyte.gz",
+        }
         classes = FASHION_CLASSES
     elif name == "mnist":
-        tr = datasets.MNIST(data_root, train=True, download=True)
-        te = datasets.MNIST(data_root, train=False, download=True)
+        base = "https://ossci-datasets.s3.amazonaws.com/mnist"
+        files = {
+            "train-images-idx3-ubyte.gz": f"{base}/train-images-idx3-ubyte.gz",
+            "train-labels-idx1-ubyte.gz": f"{base}/train-labels-idx1-ubyte.gz",
+            "t10k-images-idx3-ubyte.gz": f"{base}/t10k-images-idx3-ubyte.gz",
+            "t10k-labels-idx1-ubyte.gz": f"{base}/t10k-labels-idx1-ubyte.gz",
+        }
         classes = MNIST_CLASSES
     else:
         raise ValueError(f"Unknown dataset: {name}")
-
-    x_tr = tr.data.to(torch.float32) / 255.0
-    y_tr = tr.targets.to(torch.long)
-    x_te = te.data.to(torch.float32) / 255.0
-    y_te = te.targets.to(torch.long)
+    folder = root / name
+    for fname, url in files.items():
+        _fetch(url, folder / fname)
+    x_tr = _idx_images(folder / "train-images-idx3-ubyte.gz").to(torch.float32) / 255.0
+    y_tr = _idx_labels(folder / "train-labels-idx1-ubyte.gz")
+    x_te = _idx_images(folder / "t10k-images-idx3-ubyte.gz").to(torch.float32) / 255.0
+    y_te = _idx_labels(folder / "t10k-labels-idx1-ubyte.gz")
     return x_tr, y_tr, x_te, y_te, classes
 
 
@@ -94,10 +130,16 @@ def train_lop3(
     group_temp: float,
     direct_input: bool = False,
     seed: int = 42,
+    skip_compile: bool = False,
+    arch: str = "sm_50",
 ):
     torch.manual_seed(seed)
     np.random.seed(seed)
-    device = torch.device("cuda")
+    if torch.cuda.is_available() and torch.cuda.mem_get_info()[0] > 3 * 1024**3:
+        device = torch.device("cuda")
+    else:
+        device = torch.device("cpu")
+    print(f"[{dataset_name}] training on {device}")
 
     x_tr_img, y_tr, x_te_img, y_te, classes = load_dataset(dataset_name)
     x_tr_img_g = x_tr_img.to(device)
@@ -231,8 +273,14 @@ def train_lop3(
         out_dir / "lop3_model.pt",
     )
 
-    # Compile to SM86 LOP3.LUT & verify 100.000% bit-exactness on ALL 10,000 test images!
-    compiled = compile_lop3_net(model, out_dir / "compiled", kernel_prefix=f"lop3_{dataset_name}")
+    if skip_compile:
+        print(f"Saved {out_dir / 'lop3_model.pt'} (compile skipped; arch target is {arch})")
+        return
+
+    # Compile for the requested arch and check bit-exactness against the PyTorch discrete net.
+    compiled = compile_lop3_net(
+        model, out_dir / "compiled", kernel_prefix=f"lop3_{dataset_name}", arch=arch
+    )
     x_te_bin_np = x_te_bin_g.cpu().numpy().astype(np.uint8)
     x_packed, _ = pack_bits_swar(x_te_bin_np)
     votes_gpu, pred_bits_gpu = compiled.run_votes_np(x_packed, num_samples=len(y_te))
@@ -379,6 +427,8 @@ def main():
     p.add_argument("--group-temp", type=float, default=7.0)
     p.add_argument("--direct-input", action="store_true")
     p.add_argument("--skip-mlp", action="store_true")
+    p.add_argument("--skip-compile", action="store_true")
+    p.add_argument("--arch", type=str, default="sm_50")
     args = p.parse_args()
 
     th = tuple(float(x) for x in args.thresholds.split(","))
@@ -397,6 +447,8 @@ def main():
         lr=args.lr,
         group_temp=args.group_temp,
         direct_input=args.direct_input,
+        skip_compile=args.skip_compile,
+        arch=args.arch,
     )
     if not args.skip_mlp:
         train_mlp_baselines(args.dataset, out_dir)
