@@ -119,7 +119,19 @@ A Tesla M10 card is four of those chips. With the model server unloaded, the sam
 | 3 | `85.9 M/s` | `307.4 M/s` | `348.5 M/s` |
 | **Card** | **`345.6 M/s`** | **`1.232 B/s`** | **`1.395 B/s`** |
 
-`infer_u8` on the whole card at `B = 262,144` is **`1.338 B/s`**. The four chips stay within about 1% of each other. The original 3090 peak at that batch is `7,758 M/s` on `10,496` cores. This measurement is the four Maxwell chips on one M10, `2,560` cores together, doing the same classifier with nothing else loaded.
+`infer_u8` on the whole card at `B = 262,144` is **`1.338 B/s`**. The four chips stay within about 1% of each other.
+
+### Measured via `cudaEvent` on the whole card
+
+Same comparison rows as the 3090 table, at `B = 262,144`, all four GPUs at once, model server unloaded. LOP3-NET is `infer_fast`. The MLP is the same `784 -> H1 -> H2 -> 10` net. Maxwell rejects `CUBLAS_COMPUTE_16F`, so the GEMM keeps FP16 weights and accumulates in FP32.
+
+| Comparison | LOP3-NET card | cuBLAS FP32 card | Speedup |
+|---|---:|---:|---:|
+| **Fashion-MNIST vs `(64, 32)`** (`102.8 KiB`) | `1,395 M/s` | `32.5 M/s` | **`42.9x`** |
+| **Fashion-MNIST vs `(128, 64)`** (`213.6 KiB`) | `1,395 M/s` | `17.0 M/s` | **`82.3x`** |
+| **Fashion-MNIST vs `(512, 256)`** (`1,046.5 KiB`) | `1,395 M/s` | `3.63 M/s` | **`385x`** |
+
+The 3090 row for `(64, 32)` is `7,758 M/s` against a `301.5 M/s` FP16 tensor-core MLP (`25.73x`). This row is the same two jobs on the M10 card: `1,395 M/s` against a `32.5 M/s` FP32 MLP (`42.9x`). Per chip at that batch the MLP `(64, 32)` times were `31.2 ms`, `33.5 ms`, `31.0 ms`, and `33.4 ms`.
 
 ```bash
 # Train on CPU. Skip nvcc here if the trainer and the M10 are different machines.
@@ -153,4 +165,5 @@ python3 benchmark_and_profile.py --run-dir runs/fashion_mnist_final --baseline m
 - [`lop3_net/compiler.py`](lop3_net/compiler.py) - PyTorch -> CUDA/PTX `lop3.b32` compiler, default `sm_50`, bit-sliced CSA/argmax generator, `cuobjdump -sass` auditor
 - [`train.py`](train.py), [`benchmark_cpp.cu`](benchmark_cpp.cu), [`benchmark_and_profile.py`](benchmark_and_profile.py) - training, C++ cuBLAS baseline, cold-DRAM & co-execution suite
 - [`m10_export.py`](m10_export.py), [`m10_verify.cu`](m10_verify.cu) - write the kernel plus a packed test set, then check all 10,000 predictions and time large batches on an M10
+- [`m10_mlp_bench.cu`](m10_mlp_bench.cu) - same MLP shapes as the 3090 table, FP16 weights, FP32 cuBLAS accumulate, for `sm_50`
 - [`sass/`](sass/) & [`metrics/`](metrics/) - verbatim SM86 `cuobjdump -sass` excerpts and raw benchmark JSONs
